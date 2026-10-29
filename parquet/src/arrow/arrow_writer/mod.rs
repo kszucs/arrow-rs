@@ -1132,6 +1132,7 @@ impl ArrowColumnWriter {
         let chunks = chunker.get_arrow_chunks(
             levels.def_level_data().as_ref(),
             levels.rep_level_data().as_ref(),
+            levels.non_null_indices(),
             levels.array(),
         )?;
 
