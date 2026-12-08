@@ -748,15 +748,17 @@ mod arrow_tests {
 
     use arrow::util::data_gen::create_random_batch;
     use arrow_array::cast::AsArray;
-    use arrow_array::{Array, ArrayRef, BooleanArray, Int32Array, RecordBatch};
-    use arrow_buffer::Buffer;
+    use arrow_array::{
+        Array, ArrayRef, BooleanArray, Int32Array, ListArray, RecordBatch, StructArray,
+    };
+    use arrow_buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
     use arrow_data::ArrayData;
     use arrow_schema::{DataType, Field, Fields, Schema};
 
     use crate::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use crate::arrow::arrow_writer::ArrowWriter;
     use crate::column::writer::LevelDataRef;
-    use crate::file::properties::{CdcOptions, WriterProperties};
+    use crate::file::properties::{CdcOptions, WriterProperties, WriterVersion};
     use crate::file::reader::{FileReader, SerializedFileReader};
 
     // --- Constants matching C++ TestCDCSingleRowGroup ---
@@ -826,6 +828,7 @@ mod arrow_tests {
                     Arc::new(arr)
                 }
             }
+            DataType::Int16 => gen_primitive!(arrow_array::Int16Array, |v: u64| v as i16),
             DataType::Int32 => gen_primitive!(Int32Array, |v: u64| v as i32),
             DataType::Int64 => {
                 gen_primitive!(arrow_array::Int64Array, |v: u64| v as i64)
@@ -895,6 +898,43 @@ mod arrow_tests {
             }
             DataType::Timestamp(arrow_schema::TimeUnit::Nanosecond, _) => {
                 gen_primitive!(arrow_array::TimestampNanosecondArray, |v: u64| v as i64)
+            }
+            DataType::List(field) => {
+                // Repeat the same pattern in the list array, matching C++ `GenerateArray`:
+                // null (or empty if not nullable), empty list, list of 1 element, list of 3
+                // elements
+                assert_eq!(length % 4, 0, "list length must be divisible by 4");
+                let values = generate_array(field.data_type(), field.is_nullable(), length, seed);
+                let offsets: Vec<i32> = std::iter::once(0)
+                    .chain(
+                        (0..length as i32)
+                            .step_by(4)
+                            .flat_map(|o| [o, o, o + 1, o + 4]),
+                    )
+                    .collect();
+                let nulls = nullable
+                    .then(|| NullBuffer::from((0..length).map(|i| i % 4 != 0).collect::<Vec<_>>()));
+                Arc::new(ListArray::new(
+                    field.clone(),
+                    OffsetBuffer::new(ScalarBuffer::from(offsets)),
+                    values,
+                    nulls,
+                ))
+            }
+            DataType::Struct(fields) => {
+                let children = fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, field)| {
+                        generate_array(
+                            field.data_type(),
+                            field.is_nullable(),
+                            length,
+                            seed + i as u64 * 10,
+                        )
+                    })
+                    .collect();
+                Arc::new(StructArray::new(fields.clone(), children, None))
             }
             _ => panic!("Unsupported test data type: {dtype:?}"),
         }
@@ -1020,6 +1060,11 @@ mod arrow_tests {
                 let page = page.unwrap();
                 match page.page_type() {
                     crate::basic::PageType::DATA_PAGE | crate::basic::PageType::DATA_PAGE_V2 => {
+                        // a content defined chunk boundary must never produce an empty page
+                        assert!(
+                            page.num_values() > 0,
+                            "empty data page in column {column_index}, row group {rg}"
+                        );
                         info.page_lengths.push(page.num_values() as i64);
                     }
                     crate::basic::PageType::DICTIONARY_PAGE => {
@@ -1033,9 +1078,9 @@ mod arrow_tests {
         result
     }
 
-    /// Assert that CDC chunk sizes are within the expected range.
-    /// Equivalent to C++ `AssertContentDefinedChunkSizes`.
-    fn assert_cdc_chunk_sizes(
+    /// Assert that the content defined page sizes are within the expected range.
+    /// Equivalent to C++ `AssertPageSizes`.
+    fn assert_page_sizes(
         array: &ArrayRef,
         info: &ColumnInfo,
         nullable: bool,
@@ -1102,8 +1147,6 @@ mod arrow_tests {
         max_row_group_rows: Option<usize>,
         enable_dictionary: bool,
     ) -> Vec<u8> {
-        assert!(!batches.is_empty());
-        let schema = batches[0].schema();
         let mut builder = WriterProperties::builder()
             .set_dictionary_enabled(enable_dictionary)
             .set_content_defined_chunking(Some(CdcOptions {
@@ -1114,7 +1157,13 @@ mod arrow_tests {
         if let Some(max_rows) = max_row_group_rows {
             builder = builder.set_max_row_group_row_count(Some(max_rows));
         }
-        let props = builder.build();
+        write_with_props(batches, builder.build())
+    }
+
+    /// Write batches with the given properties and validate roundtrip.
+    fn write_with_props(batches: &[&RecordBatch], props: WriterProperties) -> Vec<u8> {
+        assert!(!batches.is_empty());
+        let schema = batches[0].schema();
         let mut buf = Vec::new();
         let mut writer = ArrowWriter::try_new(&mut buf, schema.clone(), Some(props)).unwrap();
         for batch in batches {
@@ -1155,6 +1204,46 @@ mod arrow_tests {
             array.len() as i64,
             "all-null CDC pages should account for every input row"
         );
+    }
+
+    #[test]
+    fn writer_creates_chunkers_on_open() {
+        // The writer creates the chunkers of the columns when it is created, so invalid
+        // chunking options are rejected before writing any row group, and a file without
+        // row groups doesn't need them at all
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "number",
+            DataType::Int32,
+            false,
+        )]));
+        let invalid_props = WriterProperties::builder()
+            .set_content_defined_chunking(Some(CdcOptions {
+                min_chunk_size: 1,
+                max_chunk_size: 16,
+                norm_level: 0,
+            }))
+            .build();
+        let error = ArrowWriter::try_new(Vec::new(), schema.clone(), Some(invalid_props))
+            .expect_err("the invalid chunking options must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("The number of bits in the CDC mask must be between 1 and 63"),
+            "{error}"
+        );
+
+        let props = WriterProperties::builder()
+            .set_content_defined_chunking(Some(CdcOptions {
+                min_chunk_size: CDC_MIN_CHUNK_SIZE,
+                max_chunk_size: CDC_MAX_CHUNK_SIZE,
+                norm_level: 0,
+            }))
+            .build();
+        let mut buf = Vec::new();
+        let writer = ArrowWriter::try_new(&mut buf, schema, Some(props)).unwrap();
+        writer.close().unwrap();
+        let reader = SerializedFileReader::new(bytes::Bytes::from(buf)).unwrap();
+        assert_eq!(reader.metadata().num_row_groups(), 0);
     }
 
     fn read_batches(data: &[u8]) -> Vec<RecordBatch> {
@@ -1232,82 +1321,198 @@ mod arrow_tests {
         merged
     }
 
-    /// Assert exact page length differences between original and modified files.
-    /// Matches C++ `AssertPageLengthDifferences` (full version).
-    fn assert_page_length_differences(
-        original: &ColumnInfo,
-        modified: &ColumnInfo,
-        exact_equal_diffs: usize,
-        exact_larger_diffs: usize,
-        exact_smaller_diffs: usize,
-        edit_length: i64,
-    ) {
-        let diffs = find_differences(&original.page_lengths, &modified.page_lengths);
-        let expected = exact_equal_diffs + exact_larger_diffs + exact_smaller_diffs;
-
-        if diffs.len() != expected {
-            eprintln!("Original: {:?}", original.page_lengths);
-            eprintln!("Modified: {:?}", modified.page_lengths);
-            for d in &diffs {
-                eprintln!("  Diff: {:?} vs {:?}", d.0, d.1);
+    /// The number of levels the i-th value of the array takes in the pages, matching C++
+    /// `GetNumberOfLevels`. The page lengths count levels rather than values: a list takes a
+    /// level per element or a single level if it is null or empty, anything else takes a
+    /// single level.
+    fn get_number_of_levels(array: &dyn Array, i: usize) -> i64 {
+        match array.data_type() {
+            DataType::List(_) => {
+                let list = array.as_list::<i32>();
+                if list.is_null(i) {
+                    1
+                } else {
+                    list.value_length(i).max(1) as i64
+                }
             }
-        }
-        assert_eq!(
-            diffs.len(),
-            expected,
-            "Expected {expected} diffs, got {}",
-            diffs.len()
-        );
-
-        let (mut eq, mut larger, mut smaller) = (0usize, 0usize, 0usize);
-        for (left, right) in &diffs {
-            let left_sum: i64 = left.iter().sum();
-            let right_sum: i64 = right.iter().sum();
-            if left_sum == right_sum {
-                eq += 1;
-            } else if left_sum < right_sum {
-                larger += 1;
-                assert_eq!(
-                    left_sum + edit_length,
-                    right_sum,
-                    "Larger diff mismatch: {left_sum} + {edit_length} != {right_sum}"
-                );
-            } else {
-                smaller += 1;
-                assert_eq!(
-                    left_sum,
-                    right_sum + edit_length,
-                    "Smaller diff mismatch: {left_sum} != {right_sum} + {edit_length}"
-                );
+            // the other list-like types would need their own level counting
+            DataType::LargeList(_)
+            | DataType::FixedSizeList(_, _)
+            | DataType::ListView(_)
+            | DataType::LargeListView(_)
+            | DataType::Map(_, _) => {
+                panic!(
+                    "counting the levels of {} is not implemented",
+                    array.data_type()
+                )
             }
+            _ => 1,
         }
-
-        assert_eq!(eq, exact_equal_diffs, "equal diffs count");
-        assert_eq!(larger, exact_larger_diffs, "larger diffs count");
-        assert_eq!(smaller, exact_smaller_diffs, "smaller diffs count");
     }
 
-    /// Assert page length differences for update cases (simplified version).
-    /// Matches C++ `AssertPageLengthDifferences` (max_equal_diffs overload).
-    fn assert_page_length_differences_update(
+    /// The number of levels an edit adds or removes, matching C++ `GetEditLength`.
+    fn get_edit_length(array: &dyn Array) -> i64 {
+        (0..array.len())
+            .map(|i| get_number_of_levels(array, i))
+            .sum()
+    }
+
+    /// Format the original and modified sequences and the diffs between them, used as the
+    /// message of failing assertions to display the differences.
+    fn format_differences(
+        original: &[i64],
+        modified: &[i64],
+        diffs: &[(Vec<i64>, Vec<i64>)],
+    ) -> String {
+        let mut message = format!("Original: {original:?}\nModified: {modified:?}");
+        for (first, second) in diffs {
+            message += &format!("\nFirst: {first:?}\nSecond: {second:?}");
+        }
+        message
+    }
+
+    /// Prints the context of a failing assertion while the test panics, like gtest's
+    /// `SCOPED_TRACE`.
+    struct ScopedTrace(String);
+
+    impl Drop for ScopedTrace {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                eprintln!("trace: {}", self.0);
+            }
+        }
+    }
+
+    /// Asserts that the pages only changed where values were inserted or deleted, matching
+    /// C++ `AssertEditedPages`.
+    fn assert_edited_pages(
         original: &ColumnInfo,
         modified: &ColumnInfo,
-        max_equal_diffs: usize,
+        expected_length_changes: &[i64],
     ) {
+        // A longest common subsequence diff is calculated on the original and modified page
+        // lengths, so each diff is a run of changed pages. The expected_length_changes
+        // parameter specifies how much each run changes the number of values in order, e.g.
+        // the length of the inserted values or the negated length of the deleted values.
+        //
+        // For example inserting 10 values into the second page and deleting 5 values from
+        // the fourth page changes two runs of pages:
+        //
+        //   original:  100 | 200 | 300 | 400
+        //   modified:  100 | 210 | 300 | 395
+        //                    +10         -5
+        //
+        // so the expected_length_changes are [10, -5], while [10], [-5, 10] or [] fail. The
+        // pages following an edit keep their content defined boundaries, but the pages
+        // around an edit may be split or merged differently, e.g. 200 | 300 -> 150 | 360 is
+        // a single run of +10.
         let diffs = find_differences(&original.page_lengths, &modified.page_lengths);
-        assert!(
-            diffs.len() <= max_equal_diffs,
-            "Expected at most {max_equal_diffs} diffs, got {}",
-            diffs.len()
+        let length_changes: Vec<i64> = diffs
+            .iter()
+            .map(|(first, second)| second.iter().sum::<i64>() - first.iter().sum::<i64>())
+            .collect();
+        assert_eq!(
+            length_changes,
+            expected_length_changes,
+            "unexpected page length changes\n{}",
+            format_differences(&original.page_lengths, &modified.page_lengths, &diffs)
         );
-        for (left, right) in &diffs {
-            let left_sum: i64 = left.iter().sum();
-            let right_sum: i64 = right.iter().sum();
+    }
+
+    /// Asserts that there are at most max_number_of_updates runs of changed pages and none
+    /// of them changes the number of values, matching C++ `AssertUpdatedPages`.
+    fn assert_updated_pages(
+        original: &ColumnInfo,
+        modified: &ColumnInfo,
+        max_number_of_updates: usize,
+    ) {
+        // Updates replace values without inserting or deleting any, but they may move the
+        // page boundaries.
+        //
+        // For example updating values near the boundary of the first two pages moves the
+        // boundary, but the two pages still hold the same number of values:
+        //
+        //   original:  1524 | 954  | 500
+        //   modified:  1308 | 1170 | 500
+        //              1524 + 954 == 1308 + 1170
+        //
+        // so it passes with at most 1 or 2 updates, while it fails with 0 updates. Changing
+        // the number of values fails with any number of updates, e.g. 200 -> 210.
+        let diffs = find_differences(&original.page_lengths, &modified.page_lengths);
+        let message = format_differences(&original.page_lengths, &modified.page_lengths, &diffs);
+        assert!(
+            diffs.len() <= max_number_of_updates,
+            "more than {max_number_of_updates} updated runs of pages\n{message}"
+        );
+        for (first, second) in &diffs {
+            // This happens to apply to the list types as well because of the consistent
+            // array data generation.
             assert_eq!(
-                left_sum, right_sum,
-                "Update diff should not change total row count"
+                first.iter().sum::<i64>(),
+                second.iter().sum::<i64>(),
+                "an update changed the number of values\n{message}"
             );
         }
+    }
+
+    /// Asserts that the modified row group contains the values of the original row group
+    /// shifted by a moved row group boundary, matching C++ `AssertShiftedPages`.
+    fn assert_shifted_pages(
+        original: &ColumnInfo,
+        modified: &ColumnInfo,
+        number_of_shifted_levels: i64,
+    ) {
+        // The modified row group starts number_of_shifted_levels levels earlier in the data,
+        // later if negative. Only the pages cut by the row group boundaries may differ, so
+        // the page boundaries inside the data covered by both row groups must be identical.
+        //
+        // For example the previous row group grew by 128 levels, so the modified row group
+        // starts 128 levels earlier in the data and, having the same fixed length, ends 128
+        // levels earlier too. Measured from the start of the original row group:
+        //
+        //   data offset:      -128  0        1000           2208        2969   3064  3097
+        //   original:               |--------|--------------|------------------|-----|
+        //   modified:         |--------------|--------------|-----------|
+        //   compared:                        ^              ^
+        //
+        // With page lengths [1000, 1208, 856, 33] and [1128, 1208, 761] both row groups
+        // cover the data between 0 and 2969, so the boundaries 1000 and 2208 must be in both
+        // of them while the others are cut by the row group boundaries. The row groups must
+        // overlap, otherwise there would be nothing to compare.
+        let boundaries_between = |page_lengths: &[i64], mut offset: i64, begin: i64, end: i64| {
+            page_lengths
+                .iter()
+                .filter_map(|length| {
+                    offset += length;
+                    (offset > begin && offset < end).then_some(offset)
+                })
+                .collect::<Vec<i64>>()
+        };
+        let original_length: i64 = original.page_lengths.iter().sum();
+        let modified_length: i64 = modified.page_lengths.iter().sum();
+        let begin = 0i64.max(-number_of_shifted_levels);
+        let end = original_length.min(modified_length - number_of_shifted_levels);
+        assert!(
+            begin < end,
+            "the row groups don't overlap between {begin} and {end}"
+        );
+        let original_boundaries = boundaries_between(&original.page_lengths, 0, begin, end);
+        let modified_boundaries = boundaries_between(
+            &modified.page_lengths,
+            -number_of_shifted_levels,
+            begin,
+            end,
+        );
+        assert_eq!(
+            original_boundaries,
+            modified_boundaries,
+            "the page boundaries differ\n{}",
+            format_differences(
+                &original_boundaries,
+                &modified_boundaries,
+                &find_differences(&original_boundaries, &modified_boundaries)
+            )
+        );
     }
 
     // --- FindDifferences tests (ported from C++) ---
@@ -1369,6 +1574,201 @@ mod arrow_tests {
         assert_eq!(diffs[0].1, vec![393]);
     }
 
+    // --- Assertion tests (ported from C++) ---
+
+    fn pages(page_lengths: &[i64]) -> ColumnInfo {
+        ColumnInfo {
+            page_lengths: page_lengths.to_vec(),
+            has_dictionary_page: false,
+        }
+    }
+
+    /// Asserts that `f` panics with a message containing `expected`, like gtest's
+    /// `EXPECT_FATAL_FAILURE`.
+    fn assert_fails(f: impl FnOnce(), expected: &str) {
+        let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+            .expect_err("the assertion must fail");
+        let message = error
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| error.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        assert!(
+            message.contains(expected),
+            "{message:?} doesn't contain {expected:?}"
+        );
+    }
+
+    #[test]
+    fn test_assert_edited_pages_identical() {
+        assert_edited_pages(&pages(&[100, 200, 300]), &pages(&[100, 200, 300]), &[]);
+        assert_fails(
+            || assert_edited_pages(&pages(&[100, 200, 300]), &pages(&[100, 200, 300]), &[10]),
+            "unexpected page length changes",
+        );
+    }
+
+    #[test]
+    fn test_assert_edited_pages_insertion() {
+        assert_edited_pages(&pages(&[100, 200, 300]), &pages(&[100, 210, 300]), &[10]);
+        assert_fails(
+            || assert_edited_pages(&pages(&[100, 200, 300]), &pages(&[100, 210, 300]), &[]),
+            "unexpected page length changes",
+        );
+        assert_fails(
+            || assert_edited_pages(&pages(&[100, 200, 300]), &pages(&[100, 210, 300]), &[-10]),
+            "unexpected page length changes",
+        );
+    }
+
+    #[test]
+    fn test_assert_edited_pages_changes_in_order() {
+        assert_edited_pages(
+            &pages(&[100, 200, 300, 400]),
+            &pages(&[100, 210, 300, 395]),
+            &[10, -5],
+        );
+        assert_fails(
+            || {
+                assert_edited_pages(
+                    &pages(&[100, 200, 300, 400]),
+                    &pages(&[100, 210, 300, 395]),
+                    &[-5, 10],
+                )
+            },
+            "unexpected page length changes",
+        );
+    }
+
+    #[test]
+    fn test_assert_edited_pages_moved_page_boundaries() {
+        // the page boundaries moved without changing the number of values
+        assert_fails(
+            || assert_edited_pages(&pages(&[1000, 1208, 3000]), &pages(&[882, 1326, 3000]), &[]),
+            "unexpected page length changes",
+        );
+    }
+
+    #[test]
+    fn test_assert_edited_pages_split_pages() {
+        // the pages around the insertion are split differently, but they form a single run
+        assert_edited_pages(
+            &pages(&[100, 200, 300, 400]),
+            &pages(&[100, 150, 360, 400]),
+            &[10],
+        );
+        assert_fails(
+            || {
+                assert_edited_pages(
+                    &pages(&[100, 200, 300, 400]),
+                    &pages(&[100, 150, 360, 400]),
+                    &[-50, 60],
+                )
+            },
+            "unexpected page length changes",
+        );
+    }
+
+    #[test]
+    fn test_assert_updated_pages_identical() {
+        assert_updated_pages(&pages(&[100, 200, 300]), &pages(&[100, 200, 300]), 0);
+    }
+
+    #[test]
+    fn test_assert_updated_pages_moved_page_boundaries() {
+        assert_updated_pages(&pages(&[1524, 954, 500]), &pages(&[1308, 1170, 500]), 1);
+        // the maximum number of updates is an upper bound
+        assert_updated_pages(&pages(&[1524, 954, 500]), &pages(&[1308, 1170, 500]), 2);
+        assert_fails(
+            || assert_updated_pages(&pages(&[1524, 954, 500]), &pages(&[1308, 1170, 500]), 0),
+            "updated runs of pages",
+        );
+    }
+
+    #[test]
+    fn test_assert_updated_pages_inserted_values() {
+        assert_fails(
+            || assert_updated_pages(&pages(&[100, 200, 300]), &pages(&[100, 210, 300]), 1),
+            "an update changed the number of values",
+        );
+    }
+
+    #[test]
+    fn test_assert_shifted_pages_not_shifted() {
+        assert_shifted_pages(&pages(&[100, 200, 300]), &pages(&[100, 200, 300]), 0);
+        assert_fails(
+            || assert_shifted_pages(&pages(&[100, 200, 300]), &pages(&[110, 190, 300]), 0),
+            "the page boundaries differ",
+        );
+    }
+
+    #[test]
+    fn test_assert_shifted_pages_shifted_by_insertion() {
+        // the modified row group starts 128 levels earlier in the data, so its first page
+        // grows and its end cuts the last pages of the original row group
+        assert_shifted_pages(
+            &pages(&[1000, 1208, 856, 33]),
+            &pages(&[1128, 1208, 761]),
+            128,
+        );
+        // a content defined boundary may fall between the old and new row group start
+        assert_shifted_pages(
+            &pages(&[1000, 1208, 856, 33]),
+            &pages(&[100, 1028, 1208, 761]),
+            128,
+        );
+        // or exactly at the old row group start, which is not compared
+        assert_shifted_pages(
+            &pages(&[1000, 1208, 856, 33]),
+            &pages(&[128, 1000, 1208, 761]),
+            128,
+        );
+        // the first content defined boundary moved from 1000 to 882
+        assert_fails(
+            || {
+                assert_shifted_pages(
+                    &pages(&[1000, 1208, 856, 33]),
+                    &pages(&[1010, 1326, 761]),
+                    128,
+                )
+            },
+            "the page boundaries differ",
+        );
+    }
+
+    #[test]
+    fn test_assert_shifted_pages_shifted_by_deletion() {
+        // the modified row group starts 128 levels later in the data
+        assert_shifted_pages(
+            &pages(&[1128, 1208, 761]),
+            &pages(&[1000, 1208, 856, 33]),
+            -128,
+        );
+        assert_fails(
+            || {
+                assert_shifted_pages(
+                    &pages(&[1128, 1208, 761]),
+                    &pages(&[1010, 1326, 856, 33]),
+                    -128,
+                )
+            },
+            "the page boundaries differ",
+        );
+    }
+
+    #[test]
+    fn test_assert_shifted_pages_not_overlapping() {
+        // a wrong shift, e.g. a wrong sign, must not pass by comparing no boundaries at all
+        assert_fails(
+            || assert_shifted_pages(&pages(&[100, 200]), &pages(&[100, 200]), 300),
+            "the row groups don't overlap",
+        );
+        assert_fails(
+            || assert_shifted_pages(&pages(&[100, 200]), &pages(&[100, 200]), -300),
+            "the row groups don't overlap",
+        );
+    }
+
     // --- Parameterized single-row-group tests via macro ---
 
     macro_rules! cdc_single_rg_tests {
@@ -1422,7 +1822,7 @@ mod arrow_tests {
                         assert_eq!(base_info.len(), 1);
                         assert_eq!(mod_info.len(), 1);
 
-                        assert_cdc_chunk_sizes(
+                        assert_page_sizes(
                             &base.column(0).clone(),
                             &base_info[0],
                             nullable,
@@ -1430,7 +1830,7 @@ mod arrow_tests {
                             CDC_MAX_CHUNK_SIZE,
                             enable_dictionary,
                         );
-                        assert_cdc_chunk_sizes(
+                        assert_page_sizes(
                             &modified.column(0).clone(),
                             &mod_info[0],
                             nullable,
@@ -1439,13 +1839,10 @@ mod arrow_tests {
                             enable_dictionary,
                         );
 
-                        assert_page_length_differences(
+                        assert_edited_pages(
                             &base_info[0],
                             &mod_info[0],
-                            0,
-                            0,
-                            1,
-                            edit_length as i64,
+                            &[-get_edit_length(part2.column(0).as_ref())],
                         );
                     }
                 }
@@ -1485,7 +1882,7 @@ mod arrow_tests {
                         assert_eq!(base_info.len(), 1);
                         assert_eq!(mod_info.len(), 1);
 
-                        assert_cdc_chunk_sizes(
+                        assert_page_sizes(
                             &base.column(0).clone(),
                             &base_info[0],
                             nullable,
@@ -1493,7 +1890,7 @@ mod arrow_tests {
                             CDC_MAX_CHUNK_SIZE,
                             enable_dictionary,
                         );
-                        assert_cdc_chunk_sizes(
+                        assert_page_sizes(
                             &modified.column(0).clone(),
                             &mod_info[0],
                             nullable,
@@ -1502,13 +1899,13 @@ mod arrow_tests {
                             enable_dictionary,
                         );
 
-                        assert_page_length_differences(
+                        assert_edited_pages(
                             &base_info[0],
                             &mod_info[0],
-                            0,
-                            0,
-                            2,
-                            edit_length as i64,
+                            &[
+                                -get_edit_length(part2.column(0).as_ref()),
+                                -get_edit_length(part4.column(0).as_ref()),
+                            ],
                         );
                     }
                 }
@@ -1546,7 +1943,7 @@ mod arrow_tests {
                         assert_eq!(base_info.len(), 1);
                         assert_eq!(mod_info.len(), 1);
 
-                        assert_cdc_chunk_sizes(
+                        assert_page_sizes(
                             &base.column(0).clone(),
                             &base_info[0],
                             nullable,
@@ -1554,7 +1951,7 @@ mod arrow_tests {
                             CDC_MAX_CHUNK_SIZE,
                             enable_dictionary,
                         );
-                        assert_cdc_chunk_sizes(
+                        assert_page_sizes(
                             &modified.column(0).clone(),
                             &mod_info[0],
                             nullable,
@@ -1563,13 +1960,10 @@ mod arrow_tests {
                             enable_dictionary,
                         );
 
-                        assert_page_length_differences(
+                        assert_edited_pages(
                             &base_info[0],
                             &mod_info[0],
-                            0,
-                            1,
-                            0,
-                            edit_length as i64,
+                            &[get_edit_length(part2.column(0).as_ref())],
                         );
                     }
                 }
@@ -1609,7 +2003,7 @@ mod arrow_tests {
                         assert_eq!(base_info.len(), 1);
                         assert_eq!(mod_info.len(), 1);
 
-                        assert_cdc_chunk_sizes(
+                        assert_page_sizes(
                             &base.column(0).clone(),
                             &base_info[0],
                             nullable,
@@ -1617,7 +2011,7 @@ mod arrow_tests {
                             CDC_MAX_CHUNK_SIZE,
                             enable_dictionary,
                         );
-                        assert_cdc_chunk_sizes(
+                        assert_page_sizes(
                             &modified.column(0).clone(),
                             &mod_info[0],
                             nullable,
@@ -1626,13 +2020,13 @@ mod arrow_tests {
                             enable_dictionary,
                         );
 
-                        assert_page_length_differences(
+                        assert_edited_pages(
                             &base_info[0],
                             &mod_info[0],
-                            0,
-                            2,
-                            0,
-                            edit_length as i64,
+                            &[
+                                get_edit_length(part2.column(0).as_ref()),
+                                get_edit_length(part4.column(0).as_ref()),
+                            ],
                         );
                     }
                 }
@@ -1671,7 +2065,7 @@ mod arrow_tests {
                         assert_eq!(base_info.len(), 1);
                         assert_eq!(mod_info.len(), 1);
 
-                        assert_cdc_chunk_sizes(
+                        assert_page_sizes(
                             &base.column(0).clone(),
                             &base_info[0],
                             nullable,
@@ -1679,7 +2073,7 @@ mod arrow_tests {
                             CDC_MAX_CHUNK_SIZE,
                             enable_dictionary,
                         );
-                        assert_cdc_chunk_sizes(
+                        assert_page_sizes(
                             &modified.column(0).clone(),
                             &mod_info[0],
                             nullable,
@@ -1688,7 +2082,7 @@ mod arrow_tests {
                             enable_dictionary,
                         );
 
-                        assert_page_length_differences_update(&base_info[0], &mod_info[0], 1);
+                        assert_updated_pages(&base_info[0], &mod_info[0], 1);
                     }
                 }
 
@@ -1729,7 +2123,7 @@ mod arrow_tests {
                         assert_eq!(base_info.len(), 1);
                         assert_eq!(mod_info.len(), 1);
 
-                        assert_cdc_chunk_sizes(
+                        assert_page_sizes(
                             &base.column(0).clone(),
                             &base_info[0],
                             nullable,
@@ -1737,7 +2131,7 @@ mod arrow_tests {
                             CDC_MAX_CHUNK_SIZE,
                             enable_dictionary,
                         );
-                        assert_cdc_chunk_sizes(
+                        assert_page_sizes(
                             &modified.column(0).clone(),
                             &mod_info[0],
                             nullable,
@@ -1746,7 +2140,7 @@ mod arrow_tests {
                             enable_dictionary,
                         );
 
-                        assert_page_length_differences_update(&base_info[0], &mod_info[0], 2);
+                        assert_updated_pages(&base_info[0], &mod_info[0], 2);
                     }
                 }
 
@@ -1784,7 +2178,7 @@ mod arrow_tests {
                         assert_eq!(base_info.len(), 1);
                         assert_eq!(mod_info.len(), 1);
 
-                        assert_cdc_chunk_sizes(
+                        assert_page_sizes(
                             &base.column(0).clone(),
                             &base_info[0],
                             nullable,
@@ -1792,7 +2186,7 @@ mod arrow_tests {
                             CDC_MAX_CHUNK_SIZE,
                             enable_dictionary,
                         );
-                        assert_cdc_chunk_sizes(
+                        assert_page_sizes(
                             &modified.column(0).clone(),
                             &mod_info[0],
                             nullable,
@@ -1806,13 +2200,10 @@ mod arrow_tests {
                             "Modified should have same or more pages"
                         );
 
-                        assert_page_length_differences(
+                        assert_edited_pages(
                             &base_info[0],
                             &mod_info[0],
-                            0,
-                            1,
-                            0,
-                            edit_length as i64,
+                            &[get_edit_length(part4.column(0).as_ref())],
                         );
                     }
                 }
@@ -1851,7 +2242,7 @@ mod arrow_tests {
                         assert_eq!(base_info.len(), 1);
                         assert_eq!(mod_info.len(), 1);
 
-                        assert_cdc_chunk_sizes(
+                        assert_page_sizes(
                             &base.column(0).clone(),
                             &base_info[0],
                             nullable,
@@ -1859,7 +2250,7 @@ mod arrow_tests {
                             CDC_MAX_CHUNK_SIZE,
                             enable_dictionary,
                         );
-                        assert_cdc_chunk_sizes(
+                        assert_page_sizes(
                             &modified.column(0).clone(),
                             &mod_info[0],
                             nullable,
@@ -1875,6 +2266,11 @@ mod arrow_tests {
                             assert_eq!(bp[i], mp[i], "Page {i} should be identical");
                         }
                         assert!(mp[bp.len() - 1] >= bp[bp.len() - 1]);
+                        assert_edited_pages(
+                            &base_info[0],
+                            &mod_info[0],
+                            &[get_edit_length(part4.column(0).as_ref())],
+                        );
                     }
                 }
 
@@ -1927,7 +2323,7 @@ mod arrow_tests {
                         assert_eq!(info.len(), 1);
 
                         // Verify CDC actually produced content-defined chunks
-                        assert_cdc_chunk_sizes(
+                        assert_page_sizes(
                             &sliced.column(0).clone(),
                             &info[0],
                             nullable,
@@ -1935,6 +2331,73 @@ mod arrow_tests {
                             CDC_MAX_CHUNK_SIZE,
                             true,
                         );
+                    }
+                }
+
+                #[test]
+                fn independent_of_write_calls() {
+                    // The chunker state is carried over between the write calls of a column
+                    // chunk, so writing the column as a single batch or as multiple batches
+                    // must produce the same pages. Each page of the single batch is written
+                    // with two calls: the first one starts at the page, so it starts with a
+                    // content defined chunk boundary, and the second one starts in the middle
+                    // of the page, so it continues the chunk of the previous call:
+                    //
+                    //   single call:   |         page 0          |        page 1        |
+                    //   write calls:   |   call 0   |   call 1   |  call 2   |  call 3  |
+                    //   pages:         |         page 0          |        page 1        |
+                    let (dtype, nullable, part_length, edit_length) = config();
+                    let schema = make_schema(&dtype, nullable);
+
+                    let table = concat_batches([
+                        &generate_table(&schema, part_length, 0),
+                        &generate_table(&schema, edit_length, 1),
+                        &generate_table(&schema, part_length, part_length as u64),
+                    ]);
+                    let array = table.column(0);
+
+                    for enable_dictionary in [false, true] {
+                        let data = write_with_cdc_options(
+                            &[&table],
+                            CDC_MIN_CHUNK_SIZE,
+                            CDC_MAX_CHUNK_SIZE,
+                            Some(CDC_ROW_GROUP_LENGTH),
+                            enable_dictionary,
+                        );
+                        let info = get_column_info(&data, 0);
+                        assert_eq!(info.len(), 1);
+                        assert!(info[0].page_lengths.len() > 1);
+
+                        let mut calls = Vec::new();
+                        let mut row = 0;
+                        for &page_length in &info[0].page_lengths {
+                            // the page lengths count levels, so find the row where the page ends
+                            let page_begin = row;
+                            let mut levels = 0;
+                            while levels < page_length && row < array.len() {
+                                levels += get_number_of_levels(array.as_ref(), row);
+                                row += 1;
+                            }
+                            assert_eq!(levels, page_length);
+                            let page_middle = page_begin + (row - page_begin) / 2;
+                            if page_middle > page_begin {
+                                calls.push(table.slice(page_begin, page_middle - page_begin));
+                            }
+                            calls.push(table.slice(page_middle, row - page_middle));
+                        }
+                        assert_eq!(row, table.num_rows());
+
+                        let calls: Vec<&RecordBatch> = calls.iter().collect();
+                        let calls_data = write_with_cdc_options(
+                            &calls,
+                            CDC_MIN_CHUNK_SIZE,
+                            CDC_MAX_CHUNK_SIZE,
+                            Some(CDC_ROW_GROUP_LENGTH),
+                            enable_dictionary,
+                        );
+                        let calls_info = get_column_info(&calls_data, 0);
+                        assert_eq!(calls_info.len(), 1);
+                        assert_eq!(info[0].page_lengths, calls_info[0].page_lengths);
                     }
                 }
             }
@@ -1955,6 +2418,43 @@ mod arrow_tests {
         DataType::Timestamp(arrow_schema::TimeUnit::Nanosecond, None),
         true
     );
+    cdc_single_rg_tests!(
+        cdc_list_i16_non_null,
+        DataType::List(Arc::new(Field::new_list_field(DataType::Int16, true))),
+        false
+    );
+    cdc_single_rg_tests!(
+        cdc_list_i32_nullable,
+        DataType::List(Arc::new(Field::new_list_field(DataType::Int32, true))),
+        true
+    );
+    cdc_single_rg_tests!(
+        cdc_list_utf8_nullable,
+        DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true))),
+        true
+    );
+    cdc_single_rg_tests!(
+        cdc_struct_i32_non_null,
+        DataType::Struct(Fields::from(vec![Field::new("f0", DataType::Int32, true)])),
+        false
+    );
+    cdc_single_rg_tests!(
+        cdc_struct_f64_nullable,
+        DataType::Struct(Fields::from(vec![Field::new(
+            "f0",
+            DataType::Float64,
+            true
+        )])),
+        true
+    );
+    cdc_single_rg_tests!(
+        cdc_list_struct_i32_non_null,
+        DataType::List(Arc::new(Field::new_list_field(
+            DataType::Struct(Fields::from(vec![Field::new("f0", DataType::Int32, true)])),
+            true
+        ))),
+        false
+    );
 
     // --- Multiple row group tests matching C++ TestCDCMultipleRowGroups ---
 
@@ -1973,8 +2473,24 @@ mod arrow_tests {
             ]))
         }
 
+        fn write(batches: &[&RecordBatch], row_group_length: usize) -> Vec<u8> {
+            write_with_cdc_options(
+                batches,
+                CDC_MIN_CHUNK_SIZE,
+                CDC_MAX_CHUNK_SIZE,
+                Some(row_group_length),
+                false,
+            )
+        }
+
         #[test]
         fn insert_once() {
+            // The row groups have a fixed length, so the inserted values shift the data of
+            // the subsequent row groups:
+            //
+            //   row groups:  |    rg0    |    rg1    |    rg2    |    rg3    | ... |rg6|
+            //   base:        |         part1         |e1|        part2        | ...
+            //   modified:    |         part1         |e1|e2|        part2        | ...
             let s = schema();
             let part1 = generate_table(&s, PART_LENGTH, 0);
             let part2 = generate_table(&s, PART_LENGTH, 2);
@@ -1986,20 +2502,8 @@ mod arrow_tests {
             let modified = concat_batches([&part1, &edit1, &edit2, &part2, &part3]);
             assert_eq!(modified.num_rows(), base.num_rows() + EDIT_LENGTH);
 
-            let base_data = write_with_cdc_options(
-                &[&base],
-                CDC_MIN_CHUNK_SIZE,
-                CDC_MAX_CHUNK_SIZE,
-                Some(ROW_GROUP_LENGTH),
-                false,
-            );
-            let mod_data = write_with_cdc_options(
-                &[&modified],
-                CDC_MIN_CHUNK_SIZE,
-                CDC_MAX_CHUNK_SIZE,
-                Some(ROW_GROUP_LENGTH),
-                false,
-            );
+            let base_data = write(&[&base], ROW_GROUP_LENGTH);
+            let mod_data = write(&[&modified], ROW_GROUP_LENGTH);
 
             for col in 0..s.fields().len() {
                 let base_info = get_column_info(&base_data, col);
@@ -2008,35 +2512,31 @@ mod arrow_tests {
                 assert_eq!(base_info.len(), 7, "expected 7 row groups for col {col}");
                 assert_eq!(mod_info.len(), 7);
 
-                // First two row groups should be identical
+                // the first two row groups should be identical, each part contains two row
+                // groups and the first part is not modified
                 assert_eq!(base_info[0].page_lengths, mod_info[0].page_lengths);
                 assert_eq!(base_info[1].page_lengths, mod_info[1].page_lengths);
-
-                // Middle row groups: 1 larger + 1 smaller diff
-                for i in 2..mod_info.len() - 1 {
-                    assert_page_length_differences(
-                        &base_info[i],
-                        &mod_info[i],
-                        0,
-                        1,
-                        1,
-                        EDIT_LENGTH as i64,
-                    );
+                // then the third row group contains the insertion which causes a larger
+                // "diff" where the values are inserted and a smaller "diff" at the end of
+                // the row group because the row group length is fixed; the subsequent row
+                // groups contain the same values shifted by the insertion
+                let edit_length = get_edit_length(edit2.column(col).as_ref());
+                assert_edited_pages(&base_info[2], &mod_info[2], &[edit_length, -edit_length]);
+                for i in 3..mod_info.len() {
+                    let _trace = ScopedTrace(format!("column {col}, row group {i}"));
+                    assert_shifted_pages(&base_info[i], &mod_info[i], edit_length);
                 }
-                // Last row group: just larger
-                assert_page_length_differences(
-                    base_info.last().unwrap(),
-                    mod_info.last().unwrap(),
-                    0,
-                    1,
-                    0,
-                    EDIT_LENGTH as i64,
-                );
             }
         }
 
         #[test]
         fn delete_once() {
+            // The inverse of insert_once, the deleted values shift the data of the
+            // subsequent row groups the other way:
+            //
+            //   row groups:  |    rg0    |    rg1    |    rg2    |    rg3    | ... |rg6|
+            //   base:        |         part1         |e1|e2|        part2        | ...
+            //   modified:    |         part1         |e1|        part2        | ...
             let s = schema();
             let part1 = generate_table(&s, PART_LENGTH, 0);
             let part2 = generate_table(&s, PART_LENGTH, 2);
@@ -2044,23 +2544,12 @@ mod arrow_tests {
             let edit1 = generate_table(&s, EDIT_LENGTH, 1);
             let edit2 = generate_table(&s, EDIT_LENGTH, 3);
 
-            let base = concat_batches([&part1, &edit1, &part2, &part3, &edit2]);
-            let modified = concat_batches([&part1, &part2, &part3, &edit2]);
+            let base = concat_batches([&part1, &edit1, &edit2, &part2, &part3]);
+            let modified = concat_batches([&part1, &edit1, &part2, &part3]);
+            assert_eq!(modified.num_rows(), base.num_rows() - EDIT_LENGTH);
 
-            let base_data = write_with_cdc_options(
-                &[&base],
-                CDC_MIN_CHUNK_SIZE,
-                CDC_MAX_CHUNK_SIZE,
-                Some(ROW_GROUP_LENGTH),
-                false,
-            );
-            let mod_data = write_with_cdc_options(
-                &[&modified],
-                CDC_MIN_CHUNK_SIZE,
-                CDC_MAX_CHUNK_SIZE,
-                Some(ROW_GROUP_LENGTH),
-                false,
-            );
+            let base_data = write(&[&base], ROW_GROUP_LENGTH);
+            let mod_data = write(&[&modified], ROW_GROUP_LENGTH);
 
             for col in 0..s.fields().len() {
                 let base_info = get_column_info(&base_data, col);
@@ -2069,32 +2558,31 @@ mod arrow_tests {
                 assert_eq!(base_info.len(), 7);
                 assert_eq!(mod_info.len(), 7);
 
+                // the first two row groups should be identical, each part contains two row
+                // groups and the first part is not modified
                 assert_eq!(base_info[0].page_lengths, mod_info[0].page_lengths);
                 assert_eq!(base_info[1].page_lengths, mod_info[1].page_lengths);
-
-                for i in 2..mod_info.len() - 1 {
-                    assert_page_length_differences(
-                        &base_info[i],
-                        &mod_info[i],
-                        0,
-                        1,
-                        1,
-                        EDIT_LENGTH as i64,
-                    );
+                // then the third row group contains the deletion which causes a smaller
+                // "diff" where the values are deleted and a larger "diff" at the end of the
+                // row group because the row group length is fixed; the subsequent row groups
+                // contain the same values shifted by the deletion
+                let edit_length = get_edit_length(edit2.column(col).as_ref());
+                assert_edited_pages(&base_info[2], &mod_info[2], &[-edit_length, edit_length]);
+                for i in 3..mod_info.len() {
+                    let _trace = ScopedTrace(format!("column {col}, row group {i}"));
+                    assert_shifted_pages(&base_info[i], &mod_info[i], -edit_length);
                 }
-                assert_page_length_differences(
-                    base_info.last().unwrap(),
-                    mod_info.last().unwrap(),
-                    0,
-                    0,
-                    1,
-                    EDIT_LENGTH as i64,
-                );
             }
         }
 
         #[test]
         fn update_once() {
+            // The updated values don't shift the data, so only the pages around them may
+            // change:
+            //
+            //   row groups:  |    rg0    |    rg1    |    rg2    |    rg3    | ... |rg6|
+            //   base:        |         part1         |e1|        part2        | ...
+            //   modified:    |         part1         |e3|        part2        | ...
             let s = schema();
             let part1 = generate_table(&s, PART_LENGTH, 0);
             let part2 = generate_table(&s, PART_LENGTH, 2);
@@ -2106,20 +2594,8 @@ mod arrow_tests {
             let base = concat_batches([&part1, &edit1, &part2, &part3, &edit2]);
             let modified = concat_batches([&part1, &edit3, &part2, &part3, &edit2]);
 
-            let base_data = write_with_cdc_options(
-                &[&base],
-                CDC_MIN_CHUNK_SIZE,
-                CDC_MAX_CHUNK_SIZE,
-                Some(ROW_GROUP_LENGTH),
-                false,
-            );
-            let mod_data = write_with_cdc_options(
-                &[&modified],
-                CDC_MIN_CHUNK_SIZE,
-                CDC_MAX_CHUNK_SIZE,
-                Some(ROW_GROUP_LENGTH),
-                false,
-            );
+            let base_data = write(&[&base], ROW_GROUP_LENGTH);
+            let mod_data = write(&[&modified], ROW_GROUP_LENGTH);
 
             for col in 0..s.fields().len() {
                 let nullable = s.field(col).is_nullable();
@@ -2130,7 +2606,7 @@ mod arrow_tests {
                 assert_eq!(mod_info.len(), 7);
 
                 // Validate CDC chunk sizes on at least the first row group
-                assert_cdc_chunk_sizes(
+                assert_page_sizes(
                     &base.column(col).slice(0, ROW_GROUP_LENGTH),
                     &base_info[0],
                     nullable,
@@ -2139,14 +2615,16 @@ mod arrow_tests {
                     false,
                 );
 
+                // the first two row groups should be identical, each part contains two row
+                // groups and the first part is not modified
                 assert_eq!(base_info[0].page_lengths, mod_info[0].page_lengths);
                 assert_eq!(base_info[1].page_lengths, mod_info[1].page_lengths);
-
-                // Row group containing the edit
-                assert_page_length_differences_update(&base_info[2], &mod_info[2], 1);
-
-                // Remaining row groups should be identical
+                // then there is an update (without insertion or deletion so no shifting
+                // occurs) which causes a "diff" with both sides having the same number of
+                // values but different ones
+                assert_updated_pages(&base_info[2], &mod_info[2], 1);
                 for i in 3..mod_info.len() {
+                    // the rest of the row groups should be identical
                     assert_eq!(base_info[i].page_lengths, mod_info[i].page_lengths);
                 }
             }
@@ -2154,6 +2632,11 @@ mod arrow_tests {
 
         #[test]
         fn append() {
+            // The appended values only extend the last row group:
+            //
+            //   row groups:  |    rg0    |    rg1    | ... |    rg5    |rg6|
+            //   base:        |         part1         |e1|    ...     part3 |
+            //   modified:    |         part1         |e1|    ...     part3 |e2|
             let s = schema();
             let part1 = generate_table(&s, PART_LENGTH, 0);
             let part2 = generate_table(&s, PART_LENGTH, 2);
@@ -2164,20 +2647,8 @@ mod arrow_tests {
             let base = concat_batches([&part1, &edit1, &part2, &part3]);
             let modified = concat_batches([&part1, &edit1, &part2, &part3, &edit2]);
 
-            let base_data = write_with_cdc_options(
-                &[&base],
-                CDC_MIN_CHUNK_SIZE,
-                CDC_MAX_CHUNK_SIZE,
-                Some(ROW_GROUP_LENGTH),
-                false,
-            );
-            let mod_data = write_with_cdc_options(
-                &[&modified],
-                CDC_MIN_CHUNK_SIZE,
-                CDC_MAX_CHUNK_SIZE,
-                Some(ROW_GROUP_LENGTH),
-                false,
-            );
+            let base_data = write(&[&base], ROW_GROUP_LENGTH);
+            let mod_data = write(&[&modified], ROW_GROUP_LENGTH);
 
             for col in 0..s.fields().len() {
                 let nullable = s.field(col).is_nullable();
@@ -2188,7 +2659,7 @@ mod arrow_tests {
                 assert_eq!(mod_info.len(), 7);
 
                 // Validate CDC chunk sizes on the first row group
-                assert_cdc_chunk_sizes(
+                assert_page_sizes(
                     &base.column(col).slice(0, ROW_GROUP_LENGTH),
                     &base_info[0],
                     nullable,
@@ -2197,17 +2668,161 @@ mod arrow_tests {
                     false,
                 );
 
-                // All row groups except last should be identical
                 for i in 0..base_info.len() - 1 {
                     assert_eq!(base_info[i].page_lengths, mod_info[i].page_lengths);
                 }
+                // the last row group changes by a single run of pages holding the appended
+                // values
+                assert_edited_pages(
+                    base_info.last().unwrap(),
+                    mod_info.last().unwrap(),
+                    &[get_edit_length(edit2.column(col).as_ref())],
+                );
+            }
+        }
 
-                // Last row group: pages should be identical except last
-                let bp = &base_info.last().unwrap().page_lengths;
-                let mp = &mod_info.last().unwrap().page_lengths;
-                assert!(mp.len() >= bp.len());
-                for i in 0..bp.len() - 1 {
-                    assert_eq!(bp[i], mp[i]);
+        #[test]
+        fn independent_of_row_group_boundaries() {
+            // The content defined page boundaries must not depend on how the data is split
+            // into row groups: each row group of a multiple row group file must have the
+            // pages of a single row group file except the ones cut by the row group
+            // boundaries:
+            //
+            //   single row group:  |  page 0  |      page 1      |  page 2  |      page 3      |
+            //   row groups:        |  page 0  | page 1 || page 1 |  page 2  | page 3 || page 3 |
+            //                                          ^^                            ^^
+            //
+            // The 400 rows long row groups are shorter than the minimum chunk size of all the
+            // columns, so the chunks span multiple row groups. With row groups as long as the
+            // first page of the first column, the second row group starts at a content
+            // defined boundary of that column, so its column writer receives an empty first
+            // chunk, which must not produce an empty page: get_column_info expects every page
+            // to have values.
+            let s = schema();
+            let table = concat_batches([
+                &generate_table(&s, PART_LENGTH, 0),
+                &generate_table(&s, PART_LENGTH, 2),
+                &generate_table(&s, PART_LENGTH, 4),
+            ]);
+            let single_data = write(&[&table], table.num_rows());
+            let first_page_length = get_column_info(&single_data, 0)[0].page_lengths[0] as usize;
+            for row_group_length in [ROW_GROUP_LENGTH, 400, first_page_length] {
+                let _trace = ScopedTrace(format!("row group length {row_group_length}"));
+                let multi_data = write(&[&table], row_group_length);
+                for col in 0..s.fields().len() {
+                    let single_info = get_column_info(&single_data, col);
+                    let multi_info = get_column_info(&multi_data, col);
+                    assert_eq!(single_info.len(), 1);
+                    assert_eq!(
+                        multi_info.len(),
+                        table.num_rows().div_ceil(row_group_length)
+                    );
+                    for (i, info) in multi_info.iter().enumerate() {
+                        let _trace = ScopedTrace(format!("column {col}, row group {i}"));
+                        // the row group starts i * row_group_length rows later in the data
+                        assert_shifted_pages(
+                            &single_info[0],
+                            info,
+                            -((i * row_group_length) as i64),
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn nested_independent_of_row_group_boundaries() {
+            // Every leaf column of a nested schema has its own chunker which must be carried
+            // over between the row groups: struct.a and struct.b only have definition
+            // levels, while list.item has repetition levels too, so its chunks only end at
+            // record boundaries. The records never cross the row groups, but the chunks do.
+            // The page lengths count levels, a list takes a level per element or a single
+            // level if it is null or empty:
+            //
+            //   rows:    [1]  []  [2, 3, 4]  null  ...
+            //   levels:   1    1       3       1   ...
+            const NESTED_ROW_GROUP_LENGTH: usize = 16 * 1024;
+            let s = Arc::new(Schema::new(vec![
+                Field::new(
+                    "struct",
+                    DataType::Struct(Fields::from(vec![
+                        Field::new("a", DataType::Int32, true),
+                        Field::new("b", DataType::Utf8, true),
+                    ])),
+                    true,
+                ),
+                Field::new(
+                    "list",
+                    DataType::List(Arc::new(Field::new_list_field(DataType::Int32, true))),
+                    true,
+                ),
+            ]));
+            let table = generate_table(&s, 4 * NESTED_ROW_GROUP_LENGTH, 0);
+            for writer_version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+                let _trace = ScopedTrace(format!("writer version {writer_version:?}"));
+                let write = |row_group_length| {
+                    let props = WriterProperties::builder()
+                        .set_writer_version(writer_version)
+                        .set_dictionary_enabled(false)
+                        .set_content_defined_chunking(Some(CdcOptions {
+                            min_chunk_size: CDC_MIN_CHUNK_SIZE,
+                            max_chunk_size: CDC_MAX_CHUNK_SIZE,
+                            norm_level: 0,
+                        }))
+                        .set_max_row_group_row_count(Some(row_group_length))
+                        .build();
+                    write_with_props(&[&table], props)
+                };
+                let single_data = write(table.num_rows());
+                let multi_data = write(NESTED_ROW_GROUP_LENGTH);
+                // struct.a, struct.b and list.item
+                for leaf in 0..3 {
+                    let single_info = get_column_info(&single_data, leaf);
+                    let multi_info = get_column_info(&multi_data, leaf);
+                    assert_eq!(single_info.len(), 1);
+                    assert_eq!(multi_info.len(), 4);
+                    // each row group is shifted by the number of levels of the previous row
+                    // groups
+                    let mut previous_levels = 0;
+                    for (i, info) in multi_info.iter().enumerate() {
+                        let _trace = ScopedTrace(format!("leaf {leaf}, row group {i}"));
+                        assert_shifted_pages(&single_info[0], info, -previous_levels);
+                        previous_levels += info.page_lengths.iter().sum::<i64>();
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn record_batches_independent_of_row_group_boundaries() {
+            // The writer splits the record batches crossing the row group boundaries, the
+            // chunker state must be carried over between these row groups and write calls
+            // as well:
+            //
+            //   record batches:  | batch 0 | batch 1 | batch 2 | batch 3 | batch 4 | ...
+            //   row groups:      |          rg0          |          rg1          | ...
+            const BATCH_LENGTH: usize = 10007;
+            let s = schema();
+            let table = concat_batches([
+                &generate_table(&s, PART_LENGTH, 0),
+                &generate_table(&s, PART_LENGTH, 2),
+                &generate_table(&s, PART_LENGTH, 4),
+            ]);
+            let single_data = write(&[&table], table.num_rows());
+            let batches: Vec<RecordBatch> = (0..table.num_rows())
+                .step_by(BATCH_LENGTH)
+                .map(|offset| table.slice(offset, BATCH_LENGTH.min(table.num_rows() - offset)))
+                .collect();
+            let batches: Vec<&RecordBatch> = batches.iter().collect();
+            let batched_data = write(&batches, ROW_GROUP_LENGTH);
+            for col in 0..s.fields().len() {
+                let single_info = get_column_info(&single_data, col);
+                let batched_info = get_column_info(&batched_data, col);
+                assert_eq!(single_info.len(), 1);
+                assert_eq!(batched_info.len(), 6);
+                for (i, info) in batched_info.iter().enumerate() {
+                    let _trace = ScopedTrace(format!("column {col}, row group {i}"));
+                    assert_shifted_pages(&single_info[0], info, -((i * ROW_GROUP_LENGTH) as i64));
                 }
             }
         }
